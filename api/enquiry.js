@@ -1,7 +1,8 @@
-// Vercel serverless function: validates a missed-call follow-up demo request on the server and emails it to the business.
-// It only sends when RESEND_API_KEY, DEMO_REQUEST_TO and DEMO_REQUEST_FROM are configured. Without them it
-// answers 503 "not_configured" so the page can fall back to a mailto link instead of pretending it worked.
+// Vercel serverless function: validates a website enquiry on the server and emails it to the business.
+// It only sends when RESEND_API_KEY, ENQUIRY_TO and ENQUIRY_FROM are configured. Without them it answers
+// 503 "not_configured" so the page can offer email/WhatsApp instead of pretending the message was sent.
 
+const SERVICES = ['Web Design', 'Website Redesign', 'AI Automation', 'AI Receptionist', 'Lead Generation', 'Digital Growth', 'Other'];
 const hits = new Map(); // best-effort per-instance rate limit (resets when the instance restarts)
 const WINDOW_MS = 10 * 60 * 1000;
 const MAX_HITS = 5;
@@ -16,8 +17,9 @@ function validate(b) {
     business: clean(b.business, 160),
     email: clean(b.email, 200),
     phone: clean(b.phone, 40),
-    website: clean(b.website, 200),
-    locations: clean(b.locations, 20),
+    service: clean(b.service, 40),
+    budget: clean(b.budget, 60),
+    page: clean(b.page, 80),
     message: typeof b.message === 'string' ? b.message.replace(/\u0000/g, '').trim().slice(0, 2000) : '',
   };
   const bad = [];
@@ -26,8 +28,9 @@ function validate(b) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(out.email)) bad.push('email');
   const digits = out.phone.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 15) bad.push('phone');
-  if (out.website && !/^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}(\/\S*)?$/i.test(out.website)) bad.push('website');
-  if (b.consent !== true) bad.push('consent');
+  if (!SERVICES.includes(out.service)) bad.push('service');
+  if (out.message.length < 3) bad.push('message');
+  if (b.needsConsent === true && b.consent !== true) bad.push('consent');
   return { out, bad };
 }
 
@@ -55,8 +58,10 @@ module.exports = async (req, res) => {
   }
   if (!b || typeof b !== 'object') return res.status(400).json({ error: 'invalid_body' });
 
-  // spam traps: filled honeypot or an impossibly fast submit are acknowledged but dropped
-  if (clean(b.company2, 50) || (Number(b.elapsed) || 0) < 2500) return res.status(200).json({ ok: true });
+  // hidden field filled in: a bot. Acknowledge and drop.
+  if (clean(b.company2, 50)) return res.status(200).json({ ok: true });
+  // implausibly fast: refuse openly, so a real person is offered another way to send it
+  if ((Number(b.elapsed) || 0) < 2000) return res.status(429).json({ error: 'too_fast' });
 
   const ip = clean(String(req.headers['x-forwarded-for'] || '').split(',')[0], 64) || 'unknown';
   const now = Date.now();
@@ -70,38 +75,37 @@ module.exports = async (req, res) => {
   if (bad.length) return res.status(400).json({ error: 'invalid', fields: bad });
 
   const key = process.env.RESEND_API_KEY;
-  const to = process.env.DEMO_REQUEST_TO;
-  const from = process.env.DEMO_REQUEST_FROM;
+  const to = process.env.ENQUIRY_TO;
+  const from = process.env.ENQUIRY_FROM;
   if (!key || !to || !from) return res.status(503).json({ error: 'not_configured' });
 
   const text = [
-    'New missed-call follow-up demo request',
+    'New website enquiry',
     '',
     `Name: ${out.name}`,
     `Business: ${out.business}`,
     `Email: ${out.email}`,
     `Phone: ${out.phone}`,
-    `Website: ${out.website || '-'}`,
-    `Locations: ${out.locations || '-'}`,
+    `Service: ${out.service}`,
+    `Budget: ${out.budget || '-'}`,
+    `Sent from: ${out.page || '-'}`,
     '',
-    out.message || '(no message)',
-    '',
-    'The requester agreed to be contacted about this demo request.',
+    out.message,
   ].join('\n');
 
   try {
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from, to: to.split(',').map((s) => s.trim()).filter(Boolean), reply_to: out.email, subject: `Missed-call follow-up demo request — ${out.business}`, text }),
+      body: JSON.stringify({ from, to: to.split(',').map((s) => s.trim()).filter(Boolean), reply_to: out.email, subject: `Website enquiry: ${out.service} — ${out.business}`, text }),
     });
     if (!r.ok) {
-      console.error('demo-request: email provider returned', r.status);
+      console.error('enquiry: email provider returned', r.status);
       return res.status(502).json({ error: 'delivery_failed' });
     }
     return res.status(200).json({ ok: true });
   } catch (e) {
-    console.error('demo-request: email provider unreachable');
+    console.error('enquiry: email provider unreachable');
     return res.status(502).json({ error: 'delivery_failed' });
   }
 };

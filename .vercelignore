@@ -1,0 +1,5 @@
+# Files kept in the repo but not published to the live site
+*.zip
+screens/
+uploads/
+.DS_Store
